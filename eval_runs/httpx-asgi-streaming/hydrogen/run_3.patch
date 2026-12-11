@@ -1,0 +1,537 @@
+diff --git a/httpx/_transports/asgi.py b/httpx/_transports/asgi.py
+index 189bd0c..8affeee 100644
+--- a/httpx/_transports/asgi.py
++++ b/httpx/_transports/asgi.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import math
+ import typing
+ from contextlib import AsyncExitStack
++from types import TracebackType
+ 
+ import anyio
+ from anyio.streams.memory import MemoryObjectReceiveStream
+@@ -34,21 +35,25 @@ class ASGIResponseStream(AsyncByteStream):
+         self._closed = False
+ 
+     async def __aiter__(self) -> typing.AsyncIterator[bytes]:
++        exhausted = False
+         try:
+             async with self._receive_stream:
+                 async for chunk in self._receive_stream:
+                     yield chunk
++            exhausted = True
+         finally:
+-            await self._close(early=False)
++            with anyio.CancelScope(shield=True):
++                await self._close(early=not exhausted)
+ 
+     async def _close(self, *, early: bool) -> None:
+         if not self._closed:
+             self._closed = True
+-            await self._receive_stream.aclose()
++            self._receive_stream.close()
+             await self._close_callback(early)
+ 
+     async def aclose(self) -> None:
+-        await self._close(early=True)
++        with anyio.CancelScope(shield=True):
++            await self._close(early=True)
+ 
+ 
+ class ASGITransport(AsyncBaseTransport):
+@@ -86,6 +91,40 @@ class ASGITransport(AsyncBaseTransport):
+         self.raise_app_exceptions = raise_app_exceptions
+         self.root_path = root_path
+         self.client = client
++        self._exit_stack: AsyncExitStack | None = None
++        self._task_group: anyio.abc.TaskGroup | None = None
++        self._enter_count = 0
++
++    async def __aenter__(self) -> ASGITransport:
++        self._enter_count += 1
++        if self._exit_stack is None:
++            self._exit_stack = AsyncExitStack()
++            self._task_group = await self._exit_stack.enter_async_context(
++                anyio.create_task_group()
++            )
++        return self
++
++    async def __aexit__(
++        self,
++        exc_type: type[BaseException] | None = None,
++        exc_value: BaseException | None = None,
++        traceback: TracebackType | None = None,
++    ) -> None:
++        if self._enter_count > 0:
++            self._enter_count -= 1
++        if self._enter_count == 0 and self._exit_stack is not None:
++            exit_stack = self._exit_stack
++            self._exit_stack = None
++            self._task_group = None
++            await exit_stack.__aexit__(exc_type, exc_value, traceback)
++
++    async def aclose(self) -> None:
++        if self._exit_stack is not None:
++            self._enter_count = 0
++            exit_stack = self._exit_stack
++            self._exit_stack = None
++            self._task_group = None
++            await exit_stack.aclose()
+ 
+     async def handle_async_request(
+         self,
+@@ -139,10 +178,26 @@ class ASGITransport(AsyncBaseTransport):
+                 await disconnected.wait()
+                 return {"type": "http.disconnect"}
+ 
+-            try:
+-                body = await request_body_chunks.__anext__()
+-            except StopAsyncIteration:
+-                request_complete = True
++            body: bytes = b""
++            got_body = False
++
++            async def watch_disconnect(cancel_scope: anyio.CancelScope) -> None:
++                await disconnected.wait()
++                cancel_scope.cancel()
++
++            async with anyio.create_task_group() as tg:
++                tg.start_soon(watch_disconnect, tg.cancel_scope)
++                try:
++                    body = await request_body_chunks.__anext__()
++                    got_body = True
++                    tg.cancel_scope.cancel()
++                except StopAsyncIteration:
++                    request_complete = True
++                    tg.cancel_scope.cancel()
++
++            if disconnected.is_set() and not got_body and not request_complete:
++                return {"type": "http.disconnect"}
++            if not got_body:
+                 return {"type": "http.request", "body": b"", "more_body": False}
+             return {"type": "http.request", "body": body, "more_body": True}
+ 
+@@ -172,35 +227,50 @@ class ASGITransport(AsyncBaseTransport):
+                     disconnected.set()
+                     await send_stream.aclose()
+ 
+-        stack = AsyncExitStack()
+-        task_group = await stack.enter_async_context(anyio.create_task_group())
++        stack: AsyncExitStack | None = None
++        if self._task_group is not None:
++            task_group = self._task_group
++        else:
++            stack = AsyncExitStack()
++            task_group = await stack.enter_async_context(anyio.create_task_group())
++
++        app_cancel_scope = anyio.CancelScope()
++        cancelled_exc_class = anyio.get_cancelled_exc_class()
+ 
+         async def run_app() -> None:
+             nonlocal status_code, response_headers, app_exc
+-            try:
+-                await self.app(scope, receive, send)
+-            except BaseException as exc:
+-                if self.raise_app_exceptions:
+-                    app_exc = exc
+-                elif not response_started.is_set():
+-                    status_code = 500
+-                    response_headers = []
+-            finally:
+-                response_complete.set()
+-                disconnected.set()
+-                response_started.set()
+-                app_finished.set()
+-                await send_stream.aclose()
++            with app_cancel_scope:
++                try:
++                    await self.app(scope, receive, send)
++                except cancelled_exc_class:
++                    raise
++                except BaseException as exc:
++                    if self.raise_app_exceptions:
++                        app_exc = exc
++                    elif not response_started.is_set():
++                        status_code = 500
++                        response_headers = []
++                finally:
++                    response_complete.set()
++                    disconnected.set()
++                    response_started.set()
++                    app_finished.set()
++                    send_stream.close()
+ 
+         async def close_stream(early: bool) -> None:
+             nonlocal exc_raised
+             disconnected.set()
+             if early and not app_finished.is_set():
+-                await anyio.lowlevel.checkpoint()
++                for _ in range(5):
++                    await anyio.lowlevel.checkpoint()
++                    if app_finished.is_set():
++                        break
+                 if not app_finished.is_set():
+-                    task_group.cancel_scope.cancel()
++                    app_cancel_scope.cancel()
+             try:
+-                await stack.aclose()
++                await app_finished.wait()
++                if stack is not None:
++                    await stack.aclose()
+             finally:
+                 if app_exc is not None and not exc_raised:
+                     exc_raised = True
+@@ -212,16 +282,25 @@ class ASGITransport(AsyncBaseTransport):
+             await response_started.wait()
+         except BaseException:
+             disconnected.set()
+-            task_group.cancel_scope.cancel()
++            app_cancel_scope.cancel()
+             with anyio.CancelScope(shield=True):
+-                await stack.aclose()
++                await app_finished.wait()
++                if stack is not None:
++                    await stack.aclose()
+             raise
+ 
+         if app_exc is not None and status_code is None:
+-            await stack.aclose()
++            await app_finished.wait()
++            if stack is not None:
++                await stack.aclose()
+             raise app_exc
+ 
+-        assert status_code is not None
++        if status_code is None:
++            await app_finished.wait()
++            if stack is not None:
++                await stack.aclose()
++            raise RuntimeError("ASGI application did not send 'http.response.start'.")
++
+         assert response_headers is not None
+ 
+         stream = ASGIResponseStream(receive_stream, close_stream)
+diff --git a/tests/test_asgi.py b/tests/test_asgi.py
+index ffbc91b..9a9c41d 100644
+--- a/tests/test_asgi.py
++++ b/tests/test_asgi.py
+@@ -1,5 +1,6 @@
+ import json
+ 
++import anyio
+ import pytest
+ 
+ import httpx
+@@ -222,3 +223,312 @@ async def test_asgi_exc_no_raise():
+         response = await client.get("http://www.example.org/")
+ 
+         assert response.status_code == 500
++
++
++@pytest.mark.anyio
++async def test_asgi_incremental_streaming():
++    gate1 = anyio.Event()
++    gate2 = anyio.Event()
++    app_done = anyio.Event()
++
++    async def streaming_app(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await gate1.wait()
++        await send(
++            {"type": "http.response.body", "body": b"chunk1\n", "more_body": True}
++        )
++        await gate2.wait()
++        await send(
++            {"type": "http.response.body", "body": b"chunk2\n", "more_body": False}
++        )
++        app_done.set()
++
++    transport = httpx.ASGITransport(app=streaming_app)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream("GET", "http://www.example.org/") as response:
++            assert response.status_code == 200
++            assert not app_done.is_set()
++
++            gate1.set()
++            lines = response.aiter_lines()
++            assert await lines.__anext__() == "chunk1"
++            assert not app_done.is_set()
++
++            gate2.set()
++            assert await lines.__anext__() == "chunk2"
++            with pytest.raises(StopAsyncIteration):
++                await lines.__anext__()
++
++    assert app_done.is_set()
++
++
++@pytest.mark.anyio
++async def test_asgi_duplex_streaming():
++    pong1_seen = anyio.Event()
++    pong2_seen = anyio.Event()
++
++    async def request_stream():
++        yield b"ping1"
++        await pong1_seen.wait()
++        yield b"ping2"
++        await pong2_seen.wait()
++
++    async def duplex_app(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        while True:
++            msg = await receive()
++            if msg["type"] == "http.disconnect":
++                break
++            body = msg.get("body", b"")
++            more_body = msg.get("more_body", False)
++            if body:
++                await send(
++                    {
++                        "type": "http.response.body",
++                        "body": body.replace(b"ping", b"pong"),
++                        "more_body": True,
++                    }
++                )
++            if not more_body:
++                await send(
++                    {"type": "http.response.body", "body": b"", "more_body": False}
++                )
++                break
++
++    transport = httpx.ASGITransport(app=duplex_app)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream(
++            "POST", "http://www.example.org/", content=request_stream()
++        ) as response:
++            chunks = response.aiter_bytes()
++            assert await chunks.__anext__() == b"pong1"
++            pong1_seen.set()
++            assert await chunks.__anext__() == b"pong2"
++            pong2_seen.set()
++            with pytest.raises(StopAsyncIteration):
++                await chunks.__anext__()
++
++
++@pytest.mark.anyio
++async def test_asgi_head_suppresses_body():
++    async def app_with_body(scope, receive, send):
++        await send(
++            {
++                "type": "http.response.start",
++                "status": 200,
++                "headers": [(b"content-length", b"13")],
++            }
++        )
++        await send(
++            {"type": "http.response.body", "body": b"Hello, World!", "more_body": False}
++        )
++
++    transport = httpx.ASGITransport(app=app_with_body)
++    async with httpx.AsyncClient(transport=transport) as client:
++        response = await client.head("http://www.example.org/")
++
++    assert response.status_code == 200
++    assert response.content == b""
++
++
++@pytest.mark.anyio
++async def test_asgi_return_without_more_body_false():
++    async def app_no_more_body_false(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"part", "more_body": True})
++
++    transport = httpx.ASGITransport(app=app_no_more_body_false)
++    async with httpx.AsyncClient(transport=transport) as client:
++        response = await client.get("http://www.example.org/")
++
++    assert response.status_code == 200
++    assert response.content == b"part"
++
++
++@pytest.mark.anyio
++async def test_asgi_early_close_infinite_stream():
++    cleaned_up = False
++
++    async def infinite_stream(scope, receive, send):
++        nonlocal cleaned_up
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        try:
++            while True:
++                await send(
++                    {"type": "http.response.body", "body": b"data", "more_body": True}
++                )
++                await anyio.sleep(0.01)
++        finally:
++            cleaned_up = True
++
++    transport = httpx.ASGITransport(app=infinite_stream)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream("GET", "http://www.example.org/") as response:
++            async for chunk in response.aiter_bytes():
++                assert chunk == b"data"
++                break
++
++    assert cleaned_up
++
++
++@pytest.mark.anyio
++async def test_asgi_early_close_unblocks_receive_with_disconnect():
++    disconnect_seen = False
++
++    async def app_waiting_receive(scope, receive, send):
++        nonlocal disconnect_seen
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"first", "more_body": True})
++        more_body = True
++        while more_body:
++            msg = await receive()
++            more_body = msg.get("more_body", False)
++        msg = await receive()
++        disconnect_seen = msg == {"type": "http.disconnect"}
++
++    transport = httpx.ASGITransport(app=app_waiting_receive)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream("GET", "http://www.example.org/") as response:
++            async for chunk in response.aiter_bytes():
++                assert chunk == b"first"
++                break
++
++    assert disconnect_seen
++
++
++@pytest.mark.anyio
++async def test_asgi_early_close_duplex_unblocks_receive_with_disconnect():
++    disconnect_seen = False
++
++    async def slow_req_body():
++        yield b"part1"
++        await anyio.sleep(10)
++
++    async def duplex_app(scope, receive, send):
++        nonlocal disconnect_seen
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"hello", "more_body": True})
++        msg1 = await receive()
++        assert msg1 == {"type": "http.request", "body": b"part1", "more_body": True}
++        msg2 = await receive()
++        disconnect_seen = msg2 == {"type": "http.disconnect"}
++
++    transport = httpx.ASGITransport(app=duplex_app)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream(
++            "POST", "http://www.example.org/", content=slow_req_body()
++        ) as response:
++            async for chunk in response.aiter_bytes():
++                assert chunk == b"hello"
++                break
++
++    assert disconnect_seen
++
++
++@pytest.mark.anyio
++async def test_asgi_cancel_while_waiting_for_start():
++    cleaned_up = False
++
++    async def slow_start_app(scope, receive, send):
++        nonlocal cleaned_up
++        try:
++            await anyio.sleep(10)
++        finally:
++            cleaned_up = True
++
++    transport = httpx.ASGITransport(app=slow_start_app)
++    async with httpx.AsyncClient(transport=transport) as client:
++        with anyio.move_on_after(0.02) as cancel_scope:
++            await client.get("http://www.example.org/")
++
++    assert cancel_scope.cancelled_caught
++    assert cleaned_up
++
++
++@pytest.mark.anyio
++async def test_asgi_cancel_while_streaming():
++    cleaned_up = False
++
++    async def slow_stream_app(scope, receive, send):
++        nonlocal cleaned_up
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"hello", "more_body": True})
++        try:
++            await anyio.sleep(10)
++        finally:
++            cleaned_up = True
++
++    transport = httpx.ASGITransport(app=slow_stream_app)
++    received = []
++    async with httpx.AsyncClient(transport=transport) as client:
++        with anyio.move_on_after(0.02) as cancel_scope:
++            async with client.stream("GET", "http://www.example.org/") as response:
++                async for chunk in response.aiter_bytes():
++                    received.append(chunk)
++
++    assert cancel_scope.cancelled_caught
++    assert received == [b"hello"]
++    assert cleaned_up
++
++
++@pytest.mark.anyio
++async def test_asgi_mid_stream_exc_raise():
++    async def mid_stream_exc(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"part1", "more_body": True})
++        raise RuntimeError("boom")
++
++    transport = httpx.ASGITransport(app=mid_stream_exc, raise_app_exceptions=True)
++    received = []
++    async with httpx.AsyncClient(transport=transport) as client:
++        with pytest.raises(RuntimeError, match="boom"):
++            async with client.stream("GET", "http://www.example.org/") as response:
++                async for chunk in response.aiter_bytes():
++                    received.append(chunk)
++
++    assert received == [b"part1"]
++
++
++@pytest.mark.anyio
++async def test_asgi_mid_stream_exc_no_raise():
++    async def mid_stream_exc(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"part1", "more_body": True})
++        raise RuntimeError("boom")
++
++    transport = httpx.ASGITransport(app=mid_stream_exc, raise_app_exceptions=False)
++    async with httpx.AsyncClient(transport=transport) as client:
++        async with client.stream("GET", "http://www.example.org/") as response:
++            chunks = [chunk async for chunk in response.aiter_bytes()]
++
++    assert response.status_code == 200
++    assert chunks == [b"part1"]
++
++
++@pytest.mark.anyio
++async def test_asgi_post_stream_exc_no_raise():
++    transport = httpx.ASGITransport(
++        app=raise_exc_after_response, raise_app_exceptions=False
++    )
++    async with httpx.AsyncClient(transport=transport) as client:
++        response = await client.get("http://www.example.org/")
++
++    assert response.status_code == 200
++    assert response.content == b"Hello, World!"
++
++
++@pytest.mark.anyio
++async def test_asgi_concurrent_out_of_order_close():
++    async def app(scope, receive, send):
++        await send({"type": "http.response.start", "status": 200, "headers": []})
++        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
++
++    async with httpx.ASGITransport(app=app) as transport:
++        r1 = await transport.handle_async_request(
++            httpx.Request("GET", "http://www.example.org/1")
++        )
++        r2 = await transport.handle_async_request(
++            httpx.Request("GET", "http://www.example.org/2")
++        )
++        await r1.aclose()
++        await r2.aclose()

@@ -1,0 +1,815 @@
+diff --git a/httpx/__init__.py b/httpx/__init__.py
+index 6322504..c7f4d9b 100644
+--- a/httpx/__init__.py
++++ b/httpx/__init__.py
+@@ -82,6 +82,7 @@ __all__ = [
+     "RequestNotRead",
+     "Response",
+     "ResponseNotRead",
++    "Retry",
+     "stream",
+     "StreamClosed",
+     "StreamConsumed",
+diff --git a/httpx/_client.py b/httpx/_client.py
+index 13cd933..154d1fb 100644
+--- a/httpx/_client.py
++++ b/httpx/_client.py
+@@ -9,6 +9,8 @@ import warnings
+ from contextlib import asynccontextmanager, contextmanager
+ from types import TracebackType
+ 
++import anyio
++
+ from .__version__ import __version__
+ from ._auth import Auth, BasicAuth, FunctionAuth
+ from ._config import (
+@@ -17,8 +19,10 @@ from ._config import (
+     DEFAULT_TIMEOUT_CONFIG,
+     Limits,
+     Proxy,
++    Retry,
+     Timeout,
+ )
++from ._content import ByteStream
+ from ._decoders import SUPPORTED_DECODERS
+ from ._exceptions import (
+     InvalidURL,
+@@ -42,6 +46,7 @@ from ._types import (
+     RequestData,
+     RequestExtensions,
+     RequestFiles,
++    RetryTypes,
+     SyncByteStream,
+     TimeoutTypes,
+ )
+@@ -200,6 +205,7 @@ class BaseClient:
+         base_url: URL | str = "",
+         trust_env: bool = True,
+         default_encoding: str | typing.Callable[[bytes], str] = "utf-8",
++        retry: RetryTypes = None,
+     ) -> None:
+         event_hooks = {} if event_hooks is None else event_hooks
+ 
+@@ -210,6 +216,7 @@ class BaseClient:
+         self.headers = Headers(headers)
+         self._cookies = Cookies(cookies)
+         self._timeout = Timeout(timeout)
++        self._retry = self._build_retry(retry)
+         self.follow_redirects = follow_redirects
+         self.max_redirects = max_redirects
+         self._event_hooks = {
+@@ -258,6 +265,25 @@ class BaseClient:
+     def timeout(self, timeout: TimeoutTypes) -> None:
+         self._timeout = Timeout(timeout)
+ 
++    def _build_retry(self, retry: RetryTypes) -> Retry | None:
++        if retry is None:
++            return None
++        if isinstance(retry, Retry):
++            return retry
++        if isinstance(retry, int) and not isinstance(retry, bool):
++            return Retry(max_retries=retry)
++        raise TypeError(
++            f"Invalid 'retry' argument: {retry!r}. Expected Retry, int, or None."
++        )
++
++    @property
++    def retry(self) -> Retry | None:
++        return self._retry
++
++    @retry.setter
++    def retry(self, retry: RetryTypes) -> None:
++        self._retry = self._build_retry(retry)
++
+     @property
+     def event_hooks(self) -> dict[str, list[EventHook]]:
+         return self._event_hooks
+@@ -658,6 +684,7 @@ class Client(BaseClient):
+         base_url: URL | str = "",
+         transport: BaseTransport | None = None,
+         default_encoding: str | typing.Callable[[bytes], str] = "utf-8",
++        retry: RetryTypes = None,
+     ) -> None:
+         super().__init__(
+             auth=auth,
+@@ -671,6 +698,7 @@ class Client(BaseClient):
+             base_url=base_url,
+             trust_env=trust_env,
+             default_encoding=default_encoding,
++            retry=retry,
+         )
+ 
+         if http2:
+@@ -783,6 +811,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -822,7 +851,12 @@ class Client(BaseClient):
+             timeout=timeout,
+             extensions=extensions,
+         )
+-        return self.send(request, auth=auth, follow_redirects=follow_redirects)
++        return self.send(
++            request,
++            auth=auth,
++            follow_redirects=follow_redirects,
++            retry=retry,
++        )
+ 
+     @contextmanager
+     def stream(
+@@ -840,6 +874,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> typing.Iterator[Response]:
+         """
+@@ -869,6 +904,7 @@ class Client(BaseClient):
+             request=request,
+             auth=auth,
+             follow_redirects=follow_redirects,
++            retry=retry,
+             stream=True,
+         )
+         try:
+@@ -883,6 +919,7 @@ class Client(BaseClient):
+         stream: bool = False,
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+     ) -> Response:
+         """
+         Send a request.
+@@ -910,12 +947,18 @@ class Client(BaseClient):
+         self._set_timeout(request)
+ 
+         auth = self._build_request_auth(request, auth)
++        resolved_retry = (
++            self._retry
++            if isinstance(retry, UseClientDefault)
++            else self._build_retry(retry)
++        )
+ 
+         response = self._send_handling_auth(
+             request,
+             auth=auth,
+             follow_redirects=follow_redirects,
+             history=[],
++            retry=resolved_retry,
+         )
+         try:
+             if not stream:
+@@ -933,6 +976,7 @@ class Client(BaseClient):
+         auth: Auth,
+         follow_redirects: bool,
+         history: list[Response],
++        retry: Retry | None = None,
+     ) -> Response:
+         auth_flow = auth.sync_auth_flow(request)
+         try:
+@@ -943,6 +987,7 @@ class Client(BaseClient):
+                     request,
+                     follow_redirects=follow_redirects,
+                     history=history,
++                    retry=retry,
+                 )
+                 try:
+                     try:
+@@ -966,6 +1011,7 @@ class Client(BaseClient):
+         request: Request,
+         follow_redirects: bool,
+         history: list[Response],
++        retry: Retry | None = None,
+     ) -> Response:
+         while True:
+             if len(history) > self.max_redirects:
+@@ -976,7 +1022,7 @@ class Client(BaseClient):
+             for hook in self._event_hooks["request"]:
+                 hook(request)
+ 
+-            response = self._send_single_request(request)
++            response = self._send_single_request_with_retry(request, retry=retry)
+             try:
+                 for hook in self._event_hooks["response"]:
+                     hook(response)
+@@ -998,6 +1044,46 @@ class Client(BaseClient):
+                 response.close()
+                 raise exc
+ 
++    def _send_single_request_with_retry(
++        self,
++        request: Request,
++        retry: Retry | None,
++    ) -> Response:
++        if (
++            retry is None
++            or retry.max_retries == 0
++            or not retry.is_retryable_method(request.method)
++        ):
++            return self._send_single_request(request)
++
++        can_retry_body = isinstance(request.stream, ByteStream)
++        attempt = 0
++
++        while True:
++            attempt += 1
++            try:
++                response = self._send_single_request(request)
++            except Exception as exc:
++                if (
++                    attempt > retry.max_retries
++                    or not can_retry_body
++                    or not retry.is_retryable_exception(exc)
++                ):
++                    raise
++                delay = retry.get_backoff_time(attempt)
++            else:
++                if (
++                    attempt > retry.max_retries
++                    or not can_retry_body
++                    or not retry.is_retryable_status(response.status_code)
++                ):
++                    return response
++                delay = retry.get_backoff_time(attempt, response=response)
++                response.close()
++
++            if delay > 0:
++                time.sleep(delay)
++
+     def _send_single_request(self, request: Request) -> Response:
+         """
+         Sends a single request, without handling any redirections.
+@@ -1043,6 +1129,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1059,6 +1146,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1072,6 +1160,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1088,6 +1177,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1101,6 +1191,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1117,6 +1208,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1134,6 +1226,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1154,6 +1247,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1171,6 +1265,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1191,6 +1286,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1208,6 +1304,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1228,6 +1325,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1241,6 +1339,7 @@ class Client(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1257,6 +1356,7 @@ class Client(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1372,6 +1472,7 @@ class AsyncClient(BaseClient):
+         transport: AsyncBaseTransport | None = None,
+         trust_env: bool = True,
+         default_encoding: str | typing.Callable[[bytes], str] = "utf-8",
++        retry: RetryTypes = None,
+     ) -> None:
+         super().__init__(
+             auth=auth,
+@@ -1385,6 +1486,7 @@ class AsyncClient(BaseClient):
+             base_url=base_url,
+             trust_env=trust_env,
+             default_encoding=default_encoding,
++            retry=retry,
+         )
+ 
+         if http2:
+@@ -1497,6 +1599,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1537,7 +1640,12 @@ class AsyncClient(BaseClient):
+             timeout=timeout,
+             extensions=extensions,
+         )
+-        return await self.send(request, auth=auth, follow_redirects=follow_redirects)
++        return await self.send(
++            request,
++            auth=auth,
++            follow_redirects=follow_redirects,
++            retry=retry,
++        )
+ 
+     @asynccontextmanager
+     async def stream(
+@@ -1555,6 +1663,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> typing.AsyncIterator[Response]:
+         """
+@@ -1584,6 +1693,7 @@ class AsyncClient(BaseClient):
+             request=request,
+             auth=auth,
+             follow_redirects=follow_redirects,
++            retry=retry,
+             stream=True,
+         )
+         try:
+@@ -1598,6 +1708,7 @@ class AsyncClient(BaseClient):
+         stream: bool = False,
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+     ) -> Response:
+         """
+         Send a request.
+@@ -1625,12 +1736,18 @@ class AsyncClient(BaseClient):
+         self._set_timeout(request)
+ 
+         auth = self._build_request_auth(request, auth)
++        resolved_retry = (
++            self._retry
++            if isinstance(retry, UseClientDefault)
++            else self._build_retry(retry)
++        )
+ 
+         response = await self._send_handling_auth(
+             request,
+             auth=auth,
+             follow_redirects=follow_redirects,
+             history=[],
++            retry=resolved_retry,
+         )
+         try:
+             if not stream:
+@@ -1648,6 +1765,7 @@ class AsyncClient(BaseClient):
+         auth: Auth,
+         follow_redirects: bool,
+         history: list[Response],
++        retry: Retry | None = None,
+     ) -> Response:
+         auth_flow = auth.async_auth_flow(request)
+         try:
+@@ -1658,6 +1776,7 @@ class AsyncClient(BaseClient):
+                     request,
+                     follow_redirects=follow_redirects,
+                     history=history,
++                    retry=retry,
+                 )
+                 try:
+                     try:
+@@ -1681,6 +1800,7 @@ class AsyncClient(BaseClient):
+         request: Request,
+         follow_redirects: bool,
+         history: list[Response],
++        retry: Retry | None = None,
+     ) -> Response:
+         while True:
+             if len(history) > self.max_redirects:
+@@ -1691,7 +1811,9 @@ class AsyncClient(BaseClient):
+             for hook in self._event_hooks["request"]:
+                 await hook(request)
+ 
+-            response = await self._send_single_request(request)
++            response = await self._send_single_request_with_retry(
++                request, retry=retry
++            )
+             try:
+                 for hook in self._event_hooks["response"]:
+                     await hook(response)
+@@ -1714,6 +1836,46 @@ class AsyncClient(BaseClient):
+                 await response.aclose()
+                 raise exc
+ 
++    async def _send_single_request_with_retry(
++        self,
++        request: Request,
++        retry: Retry | None,
++    ) -> Response:
++        if (
++            retry is None
++            or retry.max_retries == 0
++            or not retry.is_retryable_method(request.method)
++        ):
++            return await self._send_single_request(request)
++
++        can_retry_body = isinstance(request.stream, ByteStream)
++        attempt = 0
++
++        while True:
++            attempt += 1
++            try:
++                response = await self._send_single_request(request)
++            except Exception as exc:
++                if (
++                    attempt > retry.max_retries
++                    or not can_retry_body
++                    or not retry.is_retryable_exception(exc)
++                ):
++                    raise
++                delay = retry.get_backoff_time(attempt)
++            else:
++                if (
++                    attempt > retry.max_retries
++                    or not can_retry_body
++                    or not retry.is_retryable_status(response.status_code)
++                ):
++                    return response
++                delay = retry.get_backoff_time(attempt, response=response)
++                await response.aclose()
++
++            if delay > 0:
++                await anyio.sleep(delay)
++
+     async def _send_single_request(self, request: Request) -> Response:
+         """
+         Sends a single request, without handling any redirections.
+@@ -1758,6 +1920,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1774,6 +1937,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1787,6 +1951,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1803,6 +1968,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1816,6 +1982,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1832,6 +1999,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1849,6 +2017,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1869,6 +2038,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1886,6 +2056,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1906,6 +2077,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1923,6 +2095,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1943,6 +2116,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+@@ -1956,6 +2130,7 @@ class AsyncClient(BaseClient):
+         auth: AuthTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         follow_redirects: bool | UseClientDefault = USE_CLIENT_DEFAULT,
+         timeout: TimeoutTypes | UseClientDefault = USE_CLIENT_DEFAULT,
++        retry: RetryTypes | UseClientDefault = USE_CLIENT_DEFAULT,
+         extensions: RequestExtensions | None = None,
+     ) -> Response:
+         """
+@@ -1972,6 +2147,7 @@ class AsyncClient(BaseClient):
+             auth=auth,
+             follow_redirects=follow_redirects,
+             timeout=timeout,
++            retry=retry,
+             extensions=extensions,
+         )
+ 
+diff --git a/httpx/_config.py b/httpx/_config.py
+index 467a6c9..e4c4bee 100644
+--- a/httpx/_config.py
++++ b/httpx/_config.py
+@@ -1,16 +1,27 @@
+ from __future__ import annotations
+ 
++import datetime
++import email.utils
++import math
+ import os
+ import typing
+ 
+-from ._models import Headers
++from ._exceptions import (
++    ConnectError,
++    ConnectTimeout,
++    PoolTimeout,
++    ReadTimeout,
++    RemoteProtocolError,
++    WriteTimeout,
++)
++from ._models import Headers, Response
+ from ._types import CertTypes, HeaderTypes, TimeoutTypes
+ from ._urls import URL
+ 
+ if typing.TYPE_CHECKING:
+     import ssl  # pragma: no cover
+ 
+-__all__ = ["Limits", "Proxy", "Timeout", "create_ssl_context"]
++__all__ = ["Limits", "Proxy", "Retry", "Timeout", "create_ssl_context"]
+ 
+ 
+ class UnsetType:
+@@ -243,6 +254,125 @@ class Proxy:
+         return f"Proxy({url_str}{auth_str}{headers_str})"
+ 
+ 
++class Retry:
++    """
++    Configuration for retrying failed HTTP requests.
++    """
++
++    def __init__(
++        self,
++        max_retries: int = 0,
++        *,
++        backoff_factor: float = 0.0,
++        max_backoff: float = 60.0,
++        retry_on_status: typing.Iterable[int] = (429, 500, 502, 503, 504),
++        retry_on_exceptions: typing.Iterable[type[Exception]] = (
++            ConnectError,
++            ConnectTimeout,
++            ReadTimeout,
++            WriteTimeout,
++            PoolTimeout,
++            RemoteProtocolError,
++        ),
++        allowed_methods: typing.Iterable[str] | None = (
++            "GET",
++            "HEAD",
++            "OPTIONS",
++            "PUT",
++            "DELETE",
++            "TRACE",
++        ),
++        respect_retry_after: bool = True,
++    ) -> None:
++        if max_retries < 0:
++            raise ValueError("'max_retries' must be non-negative.")
++        if backoff_factor < 0:
++            raise ValueError("'backoff_factor' must be non-negative.")
++        if max_backoff < 0:
++            raise ValueError("'max_backoff' must be non-negative.")
++
++        self.max_retries = max_retries
++        self.backoff_factor = backoff_factor
++        self.max_backoff = max_backoff
++        self.retry_on_status = frozenset(retry_on_status)
++        self.retry_on_exceptions = tuple(retry_on_exceptions)
++        self.allowed_methods: frozenset[str] | None = (
++            None
++            if allowed_methods is None
++            else frozenset(method.upper() for method in allowed_methods)
++        )
++        self.respect_retry_after = respect_retry_after
++
++    def is_retryable_method(self, method: str) -> bool:
++        return self.allowed_methods is None or method.upper() in self.allowed_methods
++
++    def is_retryable_status(self, status_code: int) -> bool:
++        return status_code in self.retry_on_status
++
++    def is_retryable_exception(self, exc: Exception) -> bool:
++        return isinstance(exc, self.retry_on_exceptions)
++
++    def _parse_retry_after(self, value: str) -> float | None:
++        raw = value.strip()
++        try:
++            delay = float(raw)
++        except ValueError:
++            pass
++        else:
++            if math.isnan(delay):
++                return None
++            return max(0.0, min(delay, self.max_backoff))
++
++        try:
++            dt = email.utils.parsedate_to_datetime(raw)
++        except (TypeError, ValueError, IndexError):
++            return None
++
++        if dt.tzinfo is None:
++            dt = dt.replace(tzinfo=datetime.timezone.utc)
++        delay = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
++        return max(0.0, min(delay, self.max_backoff))
++
++    def get_backoff_time(
++        self, retry_number: int, response: Response | None = None
++    ) -> float:
++        """
++        Compute the sleep duration in seconds for 1-indexed retry `retry_number`.
++        """
++        if self.respect_retry_after and response is not None:
++            retry_after = response.headers.get("retry-after")
++            if retry_after is not None:
++                parsed = self._parse_retry_after(retry_after)
++                if parsed is not None:
++                    return parsed
++
++        return min(self.backoff_factor * (2 ** (retry_number - 1)), self.max_backoff)
++
++    def __eq__(self, other: typing.Any) -> bool:
++        return (
++            isinstance(other, self.__class__)
++            and self.max_retries == other.max_retries
++            and self.backoff_factor == other.backoff_factor
++            and self.max_backoff == other.max_backoff
++            and self.retry_on_status == other.retry_on_status
++            and self.retry_on_exceptions == other.retry_on_exceptions
++            and self.allowed_methods == other.allowed_methods
++            and self.respect_retry_after == other.respect_retry_after
++        )
++
++    def __repr__(self) -> str:
++        class_name = self.__class__.__name__
++        return (
++            f"{class_name}(max_retries={self.max_retries!r}, "
++            f"backoff_factor={self.backoff_factor!r}, "
++            f"max_backoff={self.max_backoff!r}, "
++            f"retry_on_status={self.retry_on_status!r}, "
++            f"retry_on_exceptions={self.retry_on_exceptions!r}, "
++            f"allowed_methods={self.allowed_methods!r}, "
++            f"respect_retry_after={self.respect_retry_after!r})"
++        )
++
++
+ DEFAULT_TIMEOUT_CONFIG = Timeout(timeout=5.0)
+ DEFAULT_LIMITS = Limits(max_connections=100, max_keepalive_connections=20)
+ DEFAULT_MAX_REDIRECTS = 20
+diff --git a/httpx/_types.py b/httpx/_types.py
+index 704dfdf..8874ef9 100644
+--- a/httpx/_types.py
++++ b/httpx/_types.py
+@@ -23,7 +23,7 @@ from typing import (
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+     from ._auth import Auth  # noqa: F401
+-    from ._config import Proxy, Timeout  # noqa: F401
++    from ._config import Proxy, Retry, Timeout  # noqa: F401
+     from ._models import Cookies, Headers, Request  # noqa: F401
+     from ._urls import URL, QueryParams  # noqa: F401
+ 
+@@ -56,6 +56,7 @@ TimeoutTypes = Union[
+     Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
+     "Timeout",
+ ]
++RetryTypes = Union["Retry", int, None]
+ ProxyTypes = Union["URL", str, "Proxy"]
+ CertTypes = Union[str, Tuple[str, str], Tuple[str, str, str]]
+ 
